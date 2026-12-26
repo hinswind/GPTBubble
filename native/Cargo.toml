@@ -1,0 +1,24 @@
+[package]
+name = "gptbubble"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "GPTBubble"
+path = "src/main.rs"
+
+[features]
+fixture = []
+
+[dependencies]
+serde_json = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Networking_WinHttp","Win32_Security","Win32_System_Threading","Win32_System_Time","Win32_System_SystemInformation","Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"

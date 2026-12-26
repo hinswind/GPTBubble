@@ -36,30 +36,65 @@ if ($parseErrors) { throw ($parseErrors | Out-String) }
 $resolver = $watcher.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-CodexRuntime'}, $true)
 $fakeServer = (Join-Path $PSScriptRoot 'UnresponsiveServer.ps1').Replace("'", "''")
 $pwsh = (Join-Path $PSHOME 'pwsh.exe').Replace("'", "''")
-$replacement = "function Resolve-CodexRuntime { [pscustomobject]@{NodePath='$pwsh'; CodexScript='$fakeServer'} }"
+$replacement = "function Resolve-CodexRuntime { [pscustomobject]@{Executable='$pwsh'; Script='$fakeServer'; PackageRoot=`$null} }"
 $source = $watcher.Extent.Text.Replace($resolver.Extent.Text, $replacement)
-$marker = Join-Path $env:TEMP 'gptbubble-timeout-test.marker'
-if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+$marker = Join-Path $env:TEMP "gptbubble-$([guid]::NewGuid()).marker"
+$previousMarker = $env:GPTBUBBLE_TEST_MARKER
+$env:GPTBUBBLE_TEST_MARKER = $marker
 $queue = [Collections.Concurrent.ConcurrentQueue[string]]::new()
-$job = Start-ThreadJob -ScriptBlock { param($source, $queue) & ([scriptblock]::Create($source)) -CommandQueue $queue -RequestTimeoutSeconds 1 } -ArgumentList $source,$queue
-$timedOut = $false; $recovered = $false
+$job = $null
+$timedOut = $false; $refreshed = $false; $reads = 0
 try {
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    while ([DateTime]::UtcNow -lt $deadline -and -not $recovered) {
-        foreach ($line in @(Receive-Job $job)) {
-            $event = $line | ConvertFrom-Json
-            if ($event.kind -eq 'error' -and $event.message -match '超过 1 秒') { $timedOut = $true }
-            if ($event.kind -eq 'usage' -and $event.data.recovered) { $recovered = $true }
+    $job = Start-ThreadJob -ScriptBlock { param($source, $queue) & ([scriptblock]::Create($source)) -CommandQueue $queue -RequestTimeoutSeconds 2 } -ArgumentList $source,$queue
+    $deadline = [DateTime]::UtcNow.AddSeconds(17)
+    while ([DateTime]::UtcNow -lt $deadline -and $reads -lt 3) {
+        if ($job.Output.Count) {
+            foreach ($line in @(Receive-Job $job)) {
+                $event = $line | ConvertFrom-Json
+                if ($event.kind -eq 'error' -and $event.message -match '超过 2 秒') { $timedOut = $true }
+                if ($event.kind -eq 'usage' -and $event.data.recovered) { $reads = $event.data.reads }
+            }
         }
-        Start-Sleep -Milliseconds 100
+        if ($reads -eq 1 -and -not $refreshed -and [IO.File]::ReadAllText($marker) -eq 'second-read') {
+            foreach ($i in 1..20) { $queue.Enqueue('refresh') }
+            $refreshed = $true
+        }
+        Start-Sleep -Milliseconds 50
     }
-    if (-not $timedOut -or -not $recovered) { throw "Timeout recovery failed: timeout=$timedOut recovery=$recovered" }
-    Write-Output 'PASS: unresponsive server times out, reconnects and returns usage'
+    if (-not $timedOut -or -not $refreshed -or $reads -ne 3) { throw "Recovery failed: timeout=$timedOut refresh=$refreshed reads=$reads" }
+    Start-Sleep -Milliseconds 1300
+    if ($job.Output.Count -or $job.State -ne 'Running') { throw 'Redundant reads or unexpected exit after refresh burst' }
+    $queue.Enqueue('stop')
+    if (-not (Wait-Job $job -Timeout 4) -or $job.State -ne 'Completed') { throw 'Watcher did not shut down' }
+    Write-Output 'PASS: timeout recovery, large stderr, in-flight updates, coalesced refresh and clean stop'
+
+    $once = & ([scriptblock]::Create($source)) -Once -RequestTimeoutSeconds 4 | ConvertFrom-Json
+    if ($once.reads -ne 1 -or -not $once.recovered) { throw 'One-shot response changed' }
+    Write-Output 'PASS: one-shot output contains only the result'
 }
 finally {
-    $queue.Enqueue('stop')
-    Wait-Job $job -Timeout 5 | Out-Null
-    Stop-Job $job
-    Remove-Job $job -Force
+    if ($job) {
+        $queue.Enqueue('stop')
+        Wait-Job $job -Timeout 5 | Out-Null
+        Remove-Job $job -Force
+    }
+    $env:GPTBUBBLE_TEST_MARKER = $previousMarker
     if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
 }
+
+# A missing executable must still allow an immediate stop during reconnect.
+$missing = (Join-Path $PSScriptRoot "$([guid]::NewGuid()).exe").Replace("'", "''")
+$failedSource = $source.Replace("Executable='$pwsh'", "Executable='$missing'")
+$queue = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+$job = Start-ThreadJob -ScriptBlock {
+    param($source, $queue)
+    & ([scriptblock]::Create($source)) -CommandQueue $queue
+} -ArgumentList $failedSource,$queue
+try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not $job.Output.Count -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if (-not $job.Output.Count -or (Receive-Job $job | ConvertFrom-Json).kind -ne 'error') { throw 'No startup error' }
+    $queue.Enqueue('stop')
+    if (-not (Wait-Job $job -Timeout 2) -or $job.State -ne 'Completed') { throw 'Startup failure blocked shutdown' }
+    Write-Output 'PASS: shutdown during failed startup'
+} finally { Remove-Job $job -Force }

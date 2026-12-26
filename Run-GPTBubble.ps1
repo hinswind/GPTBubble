@@ -21,9 +21,6 @@ if (-not $runnerCreatedNew) {
     exit 0
 }
 
-if (-not $OverlayScriptPath) {
-    $OverlayScriptPath = Join-Path $PSScriptRoot 'CodexUsageOverlay.ps1'
-}
 if (-not $LogPath) {
     $logDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GPTBubble'
     $LogPath = Join-Path $logDirectory 'GPTBubble.log'
@@ -57,7 +54,7 @@ function Write-GPTBubbleLog([string]$Level, [string]$Message) {
 }
 
 try {
-    if (-not (Test-Path -LiteralPath $OverlayScriptPath)) {
+    if ($OverlayScriptPath -and -not (Test-Path -LiteralPath $OverlayScriptPath)) {
         throw "未找到浮层脚本：$OverlayScriptPath"
     }
 
@@ -73,9 +70,12 @@ try {
         Remove-Item -LiteralPath $StopMarkerPath -Force
     }
 
-    Write-GPTBubbleLog 'INFO' "启动浮层（PID=$PID）"
-    & $OverlayScriptPath -RefreshSeconds $RefreshSeconds -StopMarkerPath $StopMarkerPath
-    Write-GPTBubbleLog 'INFO' '浮层正常退出'
+    if ($OverlayScriptPath) {
+        & $OverlayScriptPath -RefreshSeconds $RefreshSeconds -StopMarkerPath $StopMarkerPath
+    } else {
+        Write-GPTBubbleLog 'INFO' "启动 Codex 冷启动监视（PID=$PID）"
+        & (Join-Path $PSScriptRoot 'Start-CodexPage.ps1') -Watch
+    }
     exit 0
 }
 catch {

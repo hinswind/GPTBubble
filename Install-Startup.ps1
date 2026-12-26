@@ -17,6 +17,10 @@ $legacyShortcutPath = Join-Path $startupDirectory 'Codex Usage Overlay.lnk'
 
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    $watchStop = $null
+    if ([Threading.EventWaitHandle]::TryOpenExisting('Local\GPTBubbleStopWatch', [ref]$watchStop)) {
+        try { $null = $watchStop.Set() } finally { $watchStop.Dispose() }
+    }
     if (Test-Path -LiteralPath $legacyShortcutPath) {
         Remove-Item -LiteralPath $legacyShortcutPath -Force
     }
@@ -69,39 +73,23 @@ $task = New-ScheduledTask `
     -Trigger @($trigger, $healthTrigger) `
     -Principal $principal `
     -Settings $settings `
-    -Description 'Codex 用量浮层；异常退出后自动重启，正常退出后保持关闭。'
+    -Description 'GPTBubble 仅在 Codex 新启动时尝试重开一次，加载页面额度条。'
 
-$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+$existingTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if ($existingTask -and $existingTask.State -eq 'Running') {
-    Stop-ScheduledTask -TaskName $taskName
-    $stopDeadline = [DateTime]::UtcNow.AddSeconds(5)
-    do {
-        Start-Sleep -Milliseconds 100
-        $existingTask = Get-ScheduledTask -TaskName $taskName
-    } while ($existingTask.State -eq 'Running' -and [DateTime]::UtcNow -lt $stopDeadline)
-    if ($existingTask.State -eq 'Running') {
-        throw '旧版 GPTBubble 任务未能在 5 秒内停止。'
+    # Never stop the scheduled process tree to update a running installation.
+    # The restart helper validates the existing task and preserves its triggers.
+    & (Join-Path $projectDirectory 'Restart-GPTBubble.ps1') -CheckOnly:$NoStart | Out-Null
+    return [pscustomobject]@{
+        TaskName = $existingTask.TaskName
+        State = $existingTask.State
+        User = $currentUser
+        RestartCount = $existingTask.Settings.RestartCount
+        RestartInterval = $existingTask.Settings.RestartInterval
+        HealthCheckInterval = $existingTask.Triggers.Repetition.Interval | Where-Object { $_ } | Select-Object -First 1
+        Launcher = $wscriptPath
+        LogPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GPTBubble\GPTBubble.log'
     }
-}
-
-# A previous launcher can outlive Task Scheduler's running state. Stop only
-# processes whose command line points at this project's runner/overlay.
-$managedScriptPaths = @(
-    $runnerScript,
-    (Join-Path $projectDirectory 'CodexUsageOverlay.ps1')
-)
-$managedProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $commandLine = $_.CommandLine
-    if (-not $commandLine) { return $false }
-    foreach ($managedPath in $managedScriptPaths) {
-        if ($commandLine.Contains($managedPath, [StringComparison]::OrdinalIgnoreCase)) {
-            return $true
-        }
-    }
-    return $false
-})
-foreach ($managedProcess in $managedProcesses) {
-    Stop-Process -Id $managedProcess.ProcessId -Force -ErrorAction Stop
 }
 
 Register-ScheduledTask -TaskName $taskName -InputObject $task -Force | Out-Null

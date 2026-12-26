@@ -1,0 +1,35 @@
+GPTBubble Windows 发行包
+
+安装
+1. 将 ZIP 完整解压到固定目录，例如 D:\Apps\GPTBubble。不要直接在压缩包内运行。
+2. 安装并登录 Codex 桌面端。
+3. 双击 Install.cmd，按提示完成环境检查与自己账号的登录。
+4. 如果缺少 PowerShell 7、Node.js 或 Codex CLI，安装器会给出安装命令。
+   完成依赖安装后，重新双击 Install.cmd；依赖不会被静默安装。
+5. 安装成功后可以关闭终端。下次从原图标或登录自启动打开商店版 ChatGPT（Codex）时，会尝试加载页面额度条。
+
+本包不含 PowerShell、Node.js、Codex，也不含任何账号凭据。
+首次安装需要网络。请用自己的 ChatGPT 账号登录 Codex CLI。
+如 Windows 显示安全提示，请先确认文件来自可信的 GPTBubble 发布者；不要关闭系统安全防护。
+本包包含 Windows x64 原生程序 GPTBubble.exe 和兼容脚本，未进行代码签名。企业设备可能限制程序、脚本或计划任务，需遵循公司策略。
+已有计划任务的用户可在原目录更新。下次启动助手时会优先运行原生程序，保留已有 Codex 图标和登录自启动。
+
+使用
+普通冷启动最多会正常退出再重开一次，窗口可能短暂闪现。已打开的会话、带参启动和拒绝退出时均跳过。
+增强版仅打开本机调试端口，同机其他程序也可能访问。请在可信设备上使用，完全退出客户端才会关闭端口。
+双击 start-overlay.cmd 可手动启动后台监视，双击 Open-Codex.vbs 可直接冷启动增强版。
+双击进度条：查看详情；点击窗口外关闭。
+右键进度条：刷新、查看详情或退出。
+登录慢启动时最多等待 45 秒。无法接管或标题栏持续不可用时，优先保留窗口并用旧版 Bubble 在顶部居中显示额度。
+右键退出只关闭本次打开的额度条。
+安装后不要移动或删除解压目录；移动后需要从新目录重新运行 Install.cmd。
+
+卸载
+在该目录打开终端，执行：
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\Install-Startup.ps1 -Uninstall
+如已打开增强版，右键额度条退出，待客户端正常关闭后再删除解压目录。
+日志位于 %LOCALAPPDATA%\GPTBubble，可按需保留或删除。
+卸载不会注销你的 Codex 账号，也不会卸载公共依赖。
+
+更多说明见 使用手册.md。
+项目地址：https://github.com/hinswind/GPTBubble

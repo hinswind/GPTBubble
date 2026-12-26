@@ -2,7 +2,9 @@
 param(
     [int]$RefreshSeconds = 60,
     [ValidateRange(28, 100)][double]$TitleBarHeight = 44,
-    [string]$StopMarkerPath
+    [string]$StopMarkerPath,
+    [switch]$Floating,
+    [hashtable]$Fallback
 )
 
 Set-StrictMode -Version Latest
@@ -26,7 +28,6 @@ if (-not $createdNew) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 Add-Type -TypeDefinition @'
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -37,6 +38,9 @@ public static class CodexWindowFinder
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     private struct MONITORINFO
@@ -50,7 +54,17 @@ public static class CodexWindowFinder
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hWnd);
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetParent(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
@@ -78,10 +92,44 @@ public static class CodexWindowFinder
         int attribute,
         out RECT value,
         int valueSize);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int valueSize);
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int maxCount);
+
+    public static bool IsDesktopFrame(IntPtr handle)
+    {
+        var name = new StringBuilder(64);
+        return GetClassName(handle, name, name.Capacity) > 0 &&
+            name.ToString() == "Chrome_WidgetWin_1";
+    }
+
+    // 子控件使用客户区坐标。最大化时，客户区原点可能在可见工作区之外。
+    public static RECT GetBarBounds(IntPtr parent, double width, double height, double titleHeight)
+    {
+        var dpi = GetDpiForWindow(parent);
+        if (dpi == 0 || !GetVisibleWindowRect(parent, out var frame))
+            throw new InvalidOperationException("Codex 窗口已关闭。");
+        double scale = dpi / 96.0;
+        int w = (int)Math.Round(width * scale);
+        int h = (int)Math.Round(height * scale);
+        var point = new POINT {
+            X = (frame.Left + frame.Right - w) / 2,
+            Y = frame.Top + (int)Math.Round((titleHeight * scale - h) / 2)
+        };
+        if (!ScreenToClient(parent, ref point))
+            throw new InvalidOperationException("无法定位 Codex 标题栏。");
+        return new RECT { Left = point.X, Top = point.Y, Right = point.X + w, Bottom = point.Y + h };
+    }
+
+    public static bool PositionChild(IntPtr handle, RECT bounds)
+    {
+        const uint SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
+        return SetWindowPos(handle, IntPtr.Zero, bounds.Left, bounds.Top,
+            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
 
     public static bool GetVisibleWindowRect(IntPtr hWnd, out RECT rect)
     {
@@ -127,14 +175,15 @@ public static class CodexWindowFinder
     {
         try
         {
-            var name = Process.GetProcessById((int)processId).ProcessName;
+            using var process = Process.GetProcessById((int)processId);
+            var name = process.ProcessName;
             return name.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("Codex", StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
     }
 
-    public static IntPtr FindLargestVisibleWindow()
+    public static IntPtr FindLargestVisibleWindow(uint target = 0)
     {
         IntPtr best = IntPtr.Zero;
         long bestArea = 0;
@@ -142,7 +191,10 @@ public static class CodexWindowFinder
         {
             if (!IsWindowVisible(window) || IsIconic(window)) return true;
             GetWindowThreadProcessId(window, out var processId);
-            if (!IsCodexProcess(processId)) return true;
+            if (target == 0 ? !IsCodexProcess(processId) : (target != processId || !IsDesktopFrame(window))) return true;
+            // A window on a different virtual desktop may still be WS_VISIBLE.
+            const int DWMWA_CLOAKED = 14;
+            if (DwmGetWindowAttribute(window, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
             if (!GetVisibleWindowRect(window, out var rect)) return true;
             long width = Math.Max(0, rect.Right - rect.Left);
             long height = Math.Max(0, rect.Bottom - rect.Top);
@@ -183,7 +235,7 @@ public static class CodexWindowFinder
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="224" Height="28" WindowStyle="None" Cursor="Arrow"
+        Title="GPTBubble.UsageBar" Width="224" Height="28" WindowStyle="None" Cursor="Arrow"
         AllowsTransparency="True" Background="Transparent" Topmost="False"
         ShowInTaskbar="False" ShowActivated="False" Focusable="True"
         ResizeMode="NoResize" Opacity="1">
@@ -218,7 +270,14 @@ public static class CodexWindowFinder
 
 $reader = [System.Xml.XmlNodeReader]::new($xaml)
 $window = [Windows.Markup.XamlReader]::Load($reader)
-$script:overlayHandle = [Windows.Interop.WindowInteropHelper]::new($window).EnsureHandle()
+$bar = $window.Content
+$script:contentRendered = $false
+$window.Add_ContentRendered({ $script:contentRendered = $true })
+$script:overlayHandle = [IntPtr]::Zero
+$script:childSource = $null
+$script:childParent = [IntPtr]::Zero
+$script:childBounds = $null
+$script:failedParent = [IntPtr]::Zero
 $progressFill = $window.FindName('ProgressFill')
 $periodText = $window.FindName('PeriodText')
 $percentText = $window.FindName('PercentText')
@@ -227,7 +286,7 @@ $resetCreditCountText = $window.FindName('ResetCreditCountText')
 
 $resetToolTip = [Windows.Controls.ToolTip]::new()
 $resetToolTip.Placement = 'Bottom'
-$resetToolTip.PlacementTarget = $window
+$resetToolTip.PlacementTarget = $bar
 $resetToolTip.VerticalOffset = 5
 $resetToolTip.Background = [Windows.Media.Brushes]::Transparent
 $resetToolTip.BorderThickness = [Windows.Thickness]::new(0)
@@ -245,13 +304,13 @@ $resetToolTipText.FontSize = 11
 $resetToolTipText.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString('#FF202124')
 $tipBorder.Child = $resetToolTipText
 $resetToolTip.Content = $tipBorder
-$window.ToolTip = $resetToolTip
+$bar.ToolTip = $resetToolTip
 $resetToolTip.Add_Opened({
     $tipBorder.Measure([Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
-    $resetToolTip.HorizontalOffset = ($window.ActualWidth - $tipBorder.DesiredSize.Width) / 2
+    $resetToolTip.HorizontalOffset = ($bar.ActualWidth - $tipBorder.DesiredSize.Width) / 2
 })
-[Windows.Controls.ToolTipService]::SetInitialShowDelay($window, 180)
-[Windows.Controls.ToolTipService]::SetShowDuration($window, 12000)
+[Windows.Controls.ToolTipService]::SetInitialShowDelay($bar, 180)
+[Windows.Controls.ToolTipService]::SetShowDuration($bar, 12000)
 
 $resetCreditToolTip = [Windows.Controls.ToolTip]::new()
 $resetCreditToolTip.Placement = 'Bottom'
@@ -282,6 +341,9 @@ $resetCreditToolTip.Add_Opened({
 [Windows.Controls.ToolTipService]::SetShowDuration($resetCreditBadge, 12000)
 $watcherScript = Join-Path $PSScriptRoot 'Watch-CodexUsage.ps1'
 $script:usageCommands = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+$script:sharedFeed = $null -ne $Fallback -and $null -ne $Fallback.Commands
+if ($script:sharedFeed) { $script:usageCommands = $Fallback.Commands }
+$script:lastSharedLine = $null
 $script:usageJob = $null
 $script:nextWatcherRestart = [DateTime]::MinValue
 $script:hasData = $false
@@ -405,9 +467,8 @@ function New-DetailText([string]$text, [double]$fontSize, [string]$color, [strin
 }
 
 function Add-LimitDetailCard([Windows.Controls.Panel]$parent, [object]$limitWindow) {
-    $remainingPercent = [Math]::Max(0, [Math]::Min(100, 100 - [double]$limitWindow.usedPercent))
+    $remainingPercent = 100.0 - $limitWindow.usedPercent
     $periodLabel = Format-WindowLabel ([int]$limitWindow.windowDurationMins) 0
-    $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$limitWindow.resetsAt).ToLocalTime()
 
     $card = [Windows.Controls.Border]::new()
     $card.Background = Get-UiBrush '#FFFFFFFF'
@@ -428,7 +489,11 @@ function Add-LimitDetailCard([Windows.Controls.Panel]$parent, [object]$limitWind
     $header.Children.Add($remaining) | Out-Null
     $content.Children.Add($header) | Out-Null
 
-    $reset = New-DetailText ('将于 {0} 重置' -f $resetAt.ToString('M月d日 HH:mm')) 12 '#FF777B80'
+    $resetText = if ($limitWindow.resetsAt -gt 0) {
+        $resetAt = [DateTimeOffset]::FromUnixTimeSeconds($limitWindow.resetsAt).ToLocalTime()
+        '将于 {0} 重置' -f $resetAt.ToString('M月d日 HH:mm')
+    } else { '重置时间未知' }
+    $reset = New-DetailText $resetText 12 '#FF777B80'
     $reset.Margin = [Windows.Thickness]::new(0, 4, 0, 12)
     $content.Children.Add($reset) | Out-Null
 
@@ -531,24 +596,76 @@ function Add-ResetCreditsCard([Windows.Controls.Panel]$parent, [object]$resetDat
     $parent.Children.Add($card) | Out-Null
 }
 
+function Get-CreditDisplay($bucket) {
+    $display = @{ Available='暂未提供'; Compact=$null }
+    $property = $bucket.PSObject.Properties['credits']
+    if (-not $property -or -not $property.Value) { return $display }
+    $fields = $property.Value.PSObject.Properties
+    if ($fields['unlimited'] -and $fields['unlimited'].Value -eq $true) {
+        $display.Available = '不限量'
+        return $display
+    }
+    if (-not $fields['balance']) { return $display }
+    $raw = ([string]$fields['balance'].Value).Trim()
+    $number = 0D
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    if ($raw -match '^\d+(?:\.\d+)?$' -and
+        [decimal]::TryParse($raw,[Globalization.NumberStyles]::AllowDecimalPoint,$culture,[ref]$number)) {
+        $display.Compact = [Math]::Round($number,0,[MidpointRounding]::AwayFromZero).ToString('N0',$culture)
+        $display.Available = $display.Compact
+    }
+    return $display
+}
+
+function Get-CodexBucket([object]$data) {
+    if (-not $data) { return }
+    if ($data.PSObject.Properties['rateLimitsByLimitId'] -and $data.rateLimitsByLimitId) {
+        $codexProperty = $data.rateLimitsByLimitId.PSObject.Properties['codex']
+        if ($codexProperty -and $codexProperty.Value) { return $codexProperty.Value }
+    }
+    if ($data.PSObject.Properties['rateLimits']) { return $data.rateLimits }
+}
+
+function Get-UsageWindows($bucket) {
+    foreach ($name in 'primary', 'secondary') {
+        $prop = $bucket.PSObject.Properties[$name]
+        if (-not $prop -or -not $prop.Value) { continue }
+        $fields = $prop.Value.PSObject.Properties
+        if (-not $fields['usedPercent']) { continue }
+        $used = $fields['usedPercent'].Value
+        # Null must not become 0% used. Match the page's JSON number check.
+        if (($used -isnot [int] -and $used -isnot [long] -and $used -isnot [double] -and $used -isnot [decimal]) -or
+            -not [double]::IsFinite([double]$used)) { continue }
+        $minutes = 0
+        $reset = 0L
+        if ($fields['windowDurationMins']) { $null = [int]::TryParse([string]$fields['windowDurationMins'].Value, [ref]$minutes) }
+        if ($fields['resetsAt']) { $null = [long]::TryParse([string]$fields['resetsAt'].Value, [ref]$reset) }
+        if ($reset -lt 0 -or $reset -gt 253402300799L) { $reset = 0L }
+        [pscustomobject]@{ usedPercent=[Math]::Clamp([double]$used, 0.0, 100.0); windowDurationMins=$minutes; resetsAt=$reset }
+    }
+}
+
 function Update-UsageDetails([object]$data) {
     if (-not $script:detailsWindow) { return }
+    $codexBucket = Get-CodexBucket $data
+    if (-not $codexBucket) { return }
     $body = $script:detailsWindow.FindName('DetailsBody')
     $body.Children.Clear()
 
-    $codexBucket = $null
-    if ($data.rateLimitsByLimitId) {
-        $codexProperty = $data.rateLimitsByLimitId.PSObject.Properties['codex']
-        if ($codexProperty) { $codexBucket = $codexProperty.Value }
-    }
-    if (-not $codexBucket) { $codexBucket = $data.rateLimits }
+    $creditRow = [Windows.Controls.DockPanel]::new()
+    $creditRow.Margin = [Windows.Thickness]::new(16, 0, 16, 14)
+    $creditRow.Children.Add((New-DetailText '可用额度' 14 '#FF202124' 'SemiBold')) | Out-Null
+    $available = New-DetailText (Get-CreditDisplay $codexBucket).Available 14 '#FF202124' 'SemiBold'
+    $available.TextAlignment = 'Right'
+    $creditRow.Children.Add($available) | Out-Null
+    $body.Children.Add($creditRow) | Out-Null
 
-    foreach ($windowName in @('primary', 'secondary')) {
-        if ($codexBucket -and $codexBucket.$windowName) {
-            Add-LimitDetailCard $body $codexBucket.$windowName
-        }
+    foreach ($limit in (Get-UsageWindows $codexBucket)) {
+        Add-LimitDetailCard $body $limit
     }
-    Add-ResetCreditsCard $body $data.rateLimitResetCredits
+    if ($data.PSObject.Properties['rateLimitResetCredits']) {
+        Add-ResetCreditsCard $body $data.rateLimitResetCredits
+    }
 
     $note = New-DetailText '只读展示 · 数据每 60 秒自动更新' 10 '#FF9AA0A6'
     $note.HorizontalAlignment = 'Center'
@@ -615,7 +732,12 @@ function Show-UsageDetails {
 '@
     $detailsReader = [System.Xml.XmlNodeReader]::new($detailsXaml)
     $script:detailsWindow = [Windows.Markup.XamlReader]::Load($detailsReader)
-    $script:detailsWindow.Owner = $window
+    if ($script:childSource) {
+        $owner = [Windows.Interop.WindowInteropHelper]::new($script:detailsWindow)
+        $owner.Owner = $script:childParent
+    } else {
+        $script:detailsWindow.Owner = $window
+    }
     $detailsClose = $script:detailsWindow.FindName('DetailsClose')
     $detailsHeader = $script:detailsWindow.FindName('DetailsHeader')
     $detailsClose.Add_Click({ $script:detailsWindow.Close() })
@@ -639,16 +761,17 @@ function Show-UsageDetails {
 function Update-DetailsWindowPosition {
     if (-not $script:detailsWindow) { return }
 
-    $overlayWidth = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { $window.Width }
-    $overlayHeight = if ($window.ActualHeight -gt 0) { $window.ActualHeight } else { $window.Height }
+    $anchor = if ($script:childSource) { $script:childSource.Handle } else { $script:overlayHandle }
+    $rect = [CodexWindowFinder+RECT]::new()
+    if (-not [CodexWindowFinder]::GetWindowRect($anchor, [ref]$rect)) { return }
+    $dpi = [Windows.Media.VisualTreeHelper]::GetDpi($bar)
     $detailWidth = $script:detailsWindow.Width
     $detailHeight = $script:detailsWindow.Height
-    $targetLeft = $window.Left + (($overlayWidth - $detailWidth) / 2)
-    $targetTop = $window.Top + $overlayHeight + 8
+    $targetLeft = ($rect.Left + $rect.Right) / (2 * $dpi.DpiScaleX) - $detailWidth / 2
+    $targetTop = $rect.Bottom / $dpi.DpiScaleY + 8
 
     $workArea = [CodexWindowFinder+RECT]::new()
-    if ([CodexWindowFinder]::GetMonitorWorkArea($script:overlayHandle, [ref]$workArea)) {
-        $dpi = [Windows.Media.VisualTreeHelper]::GetDpi($window)
+    if ([CodexWindowFinder]::GetMonitorWorkArea($anchor, [ref]$workArea)) {
         $workLeft = $workArea.Left / $dpi.DpiScaleX
         $workTop = $workArea.Top / $dpi.DpiScaleY
         $workRight = $workArea.Right / $dpi.DpiScaleX
@@ -662,33 +785,22 @@ function Update-DetailsWindowPosition {
 }
 
 function Show-Usage([object]$data) {
-    $script:lastUsageData = $data
-    $codexBucket = $null
-    if ($data.PSObject.Properties.Name -contains 'rateLimitsByLimitId' -and $data.rateLimitsByLimitId) {
-        $codexProperty = $data.rateLimitsByLimitId.PSObject.Properties['codex']
-        if ($codexProperty) { $codexBucket = $codexProperty.Value }
-    }
-    if (-not $codexBucket -and $data.PSObject.Properties.Name -contains 'rateLimits') {
-        $codexBucket = $data.rateLimits
-    }
+    $codexBucket = Get-CodexBucket $data
     if (-not $codexBucket) {
         throw '当前账户没有返回 Codex 主额度。'
     }
 
-    $candidateWindows = @()
-    foreach ($windowName in @('primary', 'secondary')) {
-        if ($codexBucket.PSObject.Properties.Name -contains $windowName -and $codexBucket.$windowName) {
-            $candidateWindows += $codexBucket.$windowName
-        }
-    }
+    $candidateWindows = @(Get-UsageWindows $codexBucket)
     if ($candidateWindows.Count -eq 0) {
         throw '当前账户没有返回可显示的限额窗口。'
     }
 
     # 多个窗口时显示剩余最少的一项，避免悬浮球给出过于乐观的数字。
-    $limitWindow = $candidateWindows | Sort-Object -Property usedPercent -Descending | Select-Object -First 1
-    $usedPercent = [Math]::Max(0, [Math]::Min(100, [double]$limitWindow.usedPercent))
-    $remainingPercent = 100 - $usedPercent
+    $limitWindow = $candidateWindows[0]
+    if ($candidateWindows.Count -gt 1 -and $candidateWindows[1].usedPercent -gt $limitWindow.usedPercent) {
+        $limitWindow = $candidateWindows[1]
+    }
+    $remainingPercent = 100.0 - $limitWindow.usedPercent
     $progressFill.Width = if ($remainingPercent -le 0) { 0 } else { [Math]::Max(4, 2.2 * $remainingPercent) }
     $progressFill.Background = if ($remainingPercent -lt 20) {
         New-UiGradient '#FFF8B6B1' '#FFE47D76'
@@ -702,30 +814,23 @@ function Show-Usage([object]$data) {
 
     $periodLabel = Format-WindowLabel ([int]$limitWindow.windowDurationMins) 0
     $resetLabel = Format-ResetTime ([long]$limitWindow.resetsAt)
-    $balance = 0D
-    $creditsProperty = $codexBucket.PSObject.Properties['credits']
-    $balanceProperty = if ($creditsProperty -and $creditsProperty.Value) {
-        $creditsProperty.Value.PSObject.Properties['balance']
-    } else { $null }
-    $showBalance = $remainingPercent -le 0 -and $balanceProperty -and
-        [decimal]::TryParse([string]$balanceProperty.Value,
-            [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$balance) -and
-        $balance -ge 0
-    if ($showBalance) {
+    $balance = (Get-CreditDisplay $codexBucket).Compact
+    if ($remainingPercent -le 0 -and $null -ne $balance) {
         $periodText.Text = '剩余额度'
-        $percentText.Text = [Math]::Round($balance, 0, [MidpointRounding]::AwayFromZero).ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+        $percentText.Text = $balance
     }
     else {
         $periodText.Text = $periodLabel
         $percentText.Text = ('{0:0}%' -f $remainingPercent)
     }
     $percentText.Foreground = Get-UiBrush '#FF4F5357'
-    $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$limitWindow.resetsAt).ToLocalTime()
     $resetToolTipText.Text = if ($resetLabel) {
+        $resetAt = [DateTimeOffset]::FromUnixTimeSeconds($limitWindow.resetsAt).ToLocalTime()
         "$resetLabel 重置 · $($resetAt.ToString('M月d日 HH:mm'))"
     }
     else { '重置时间未知' }
     Update-ResetCreditBadge $data
+    $script:lastUsageData = $data
     $script:hasData = $true
     if ($script:detailsWindow -and $script:detailsWindow.IsVisible) {
         Update-UsageDetails $data
@@ -742,6 +847,7 @@ function Show-UsageError([string]$message) {
 }
 
 function Start-UsageWatcher {
+    if ($script:sharedFeed) { return }
     if ($script:usageJob -and $script:usageJob.State -in @('NotStarted', 'Running')) { return }
     if ([DateTime]::Now -lt $script:nextWatcherRestart) { return }
     if ($script:usageJob) {
@@ -760,13 +866,21 @@ function Request-UsageRefresh {
 }
 
 function Receive-UsageEvents {
-    if (-not $script:usageJob) {
+    if (-not $script:sharedFeed -and -not $script:usageJob) {
         Start-UsageWatcher
         return
     }
 
     try {
-        $eventLines = @(Receive-Job -Job $script:usageJob -ErrorAction Stop)
+        if ($script:sharedFeed) {
+            $line = $Fallback.Latest
+            if (-not $line -or $line -eq $script:lastSharedLine) { return }
+            $script:lastSharedLine = $line
+            $eventLines = @($line)
+        } else {
+            if ($script:usageJob.State -eq 'Running' -and $script:usageJob.Output.Count -eq 0) { return }
+            $eventLines = @(Receive-Job -Job $script:usageJob -ErrorAction Stop)
+        }
         foreach ($eventLine in $eventLines) {
             if (-not $eventLine) { continue }
             $usageEvent = ([string]$eventLine).Trim() | ConvertFrom-Json -Depth 24
@@ -788,7 +902,7 @@ function Receive-UsageEvents {
         if (-not $script:hasData) { Show-UsageError $message }
     }
 
-    if ($script:usageJob.State -notin @('NotStarted', 'Running')) {
+    if (-not $script:sharedFeed -and $script:usageJob.State -notin @('NotStarted', 'Running')) {
         Remove-Job -Job $script:usageJob -Force -ErrorAction SilentlyContinue
         $script:usageJob = $null
         $script:nextWatcherRestart = [DateTime]::Now.AddSeconds(3)
@@ -798,11 +912,106 @@ function Receive-UsageEvents {
 $script:lastOverlayLeft = [double]::NaN
 $script:lastOverlayTop = [double]::NaN
 
+function Disconnect-UsageBar {
+    if (-not $script:childSource) { return }
+    if ($script:detailsWindow) { $script:detailsWindow.Close() }
+    $source = $script:childSource
+    $script:childSource = $null
+    $script:childParent = [IntPtr]::Zero
+    $script:childBounds = $null
+    # 父窗口退出时 Windows 也可能已经销毁了子窗口。
+    if (-not $source.IsDisposed) {
+        $source.RootVisual = $null
+        $source.Dispose()
+    }
+}
+
+function Update-EmbeddedBar([IntPtr]$parentHandle) {
+    if ($script:childSource -and ($script:childSource.IsDisposed -or
+        $script:childParent -ne $parentHandle -or
+        [CodexWindowFinder]::GetParent($script:childSource.Handle) -ne $parentHandle)) {
+        Disconnect-UsageBar
+    }
+    # 只在创建和定位本进程的子控件期间匹配父窗口的 DPI 上下文。
+    $dpiContext = [CodexWindowFinder]::GetWindowDpiAwarenessContext($parentHandle)
+    if ($dpiContext -eq [IntPtr]::Zero) { throw '无法读取 Codex 窗口缩放信息。' }
+    $previous = [CodexWindowFinder]::SetThreadDpiAwarenessContext($dpiContext)
+    if ($previous -eq [IntPtr]::Zero) { throw '无法匹配 Codex 窗口缩放。' }
+    try {
+        $bounds = [CodexWindowFinder]::GetBarBounds($parentHandle, $bar.Width, $bar.Height, $TitleBarHeight)
+        if (-not $script:childSource) {
+            if ($window.IsVisible) { $window.Hide() }
+            if ($script:detailsWindow) { $script:detailsWindow.Close() }
+            $window.Content = $null
+            $options = [Windows.Interop.HwndSourceParameters]::new(
+                'GPTBubble.UsageBar', ($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
+            $options.ParentWindow = $parentHandle
+            $options.WindowStyle = 0x44000000 # WS_CHILD | WS_CLIPSIBLINGS
+            $options.ExtendedWindowStyle = 0x08000004 # WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY
+            $options.UsesPerPixelTransparency = $true
+            $options.PositionX = $bounds.Left
+            $options.PositionY = $bounds.Top
+            $script:childSource = [Windows.Interop.HwndSource]::new($options)
+            $script:childParent = $parentHandle
+            if ([CodexWindowFinder]::GetParent($script:childSource.Handle) -ne $parentHandle) {
+                throw 'Windows 未建立父子窗口关系。'
+            }
+            $script:childSource.CompositionTarget.BackgroundColor = [Windows.Media.Colors]::Transparent
+            $script:childSource.RootVisual = $bar
+        }
+        $changed = -not $bounds.Equals($script:childBounds)
+        if ($changed -or -not [CodexWindowFinder]::IsWindowVisible($script:childSource.Handle)) {
+            if (-not [CodexWindowFinder]::PositionChild($script:childSource.Handle, $bounds)) {
+                throw '无法显示内嵌额度条。'
+            }
+            if ($null -eq $script:childBounds -and
+                (Get-Command Write-GPTBubbleLog -CommandType Function -ErrorAction SilentlyContinue)) {
+                Write-GPTBubbleLog 'INFO' "额度条已内嵌（父窗口=$parentHandle，子窗口=$($script:childSource.Handle)）"
+            }
+            $script:childBounds = $bounds
+        }
+        if ($script:detailsWindow -and $script:detailsWindow.IsVisible) { Update-DetailsWindowPosition }
+        return $changed
+    }
+    finally {
+        [CodexWindowFinder]::SetThreadDpiAwarenessContext($previous) | Out-Null
+    }
+}
+
 function Update-OverlayVisibility {
     $positionChanged = $false
-    $codexWindow = [CodexWindowFinder]::FindLargestVisibleWindow()
+    if ($Fallback) {
+        if ($Fallback.Stop -or $Fallback.App.HasExited) { return $false }
+        # A prepared bar can consume shared data but cannot create a visible
+        # window until the page has confirmed its slot is hidden.
+        if ($Fallback['Preparing']) { return $false }
+        $codexWindow = [CodexWindowFinder]::FindLargestVisibleWindow($Fallback.App.Id)
+    } else {
+        $codexWindow = [CodexWindowFinder]::FindLargestVisibleWindow()
+    }
     $shouldShow = $codexWindow -ne [IntPtr]::Zero
+    if ($script:failedParent -ne $codexWindow) { $script:failedParent = [IntPtr]::Zero }
+    if ($shouldShow -and -not $Floating -and $script:failedParent -ne $codexWindow -and
+        [CodexWindowFinder]::IsDesktopFrame($codexWindow)) {
+        try {
+            return Update-EmbeddedBar $codexWindow
+        }
+        catch {
+            $script:failedParent = $codexWindow
+            if (Get-Command Write-GPTBubbleLog -CommandType Function -ErrorAction SilentlyContinue) {
+                Write-GPTBubbleLog 'WARN' "内嵌失败，回退到浮层。$($_.Exception.Message)"
+            }
+        }
+    }
+    Disconnect-UsageBar
     if ($shouldShow) {
+        if (-not $window.Content) { $window.Content = $bar }
+        if ($script:overlayHandle -eq [IntPtr]::Zero) {
+            $script:overlayHandle = [Windows.Interop.WindowInteropHelper]::new($window).EnsureHandle()
+            # Keep this small transparent surface independent of GPU resets.
+            $source = [Windows.Interop.HwndSource]::FromHwnd($script:overlayHandle)
+            $source.CompositionTarget.RenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
+        }
         $rect = [CodexWindowFinder+RECT]::new()
         if ([CodexWindowFinder]::GetVisibleWindowRect($codexWindow, [ref]$rect)) {
             $dpi = [Windows.Media.VisualTreeHelper]::GetDpi($window)
@@ -831,6 +1040,7 @@ function Update-OverlayVisibility {
         [CodexWindowFinder]::PlaceWindowAbove($script:overlayHandle, $codexWindow) | Out-Null
     }
     elseif ($window.IsVisible) {
+        if ($script:detailsWindow) { $script:detailsWindow.Close() }
         $window.Hide()
         $positionChanged = $true
     }
@@ -929,12 +1139,13 @@ $usagePageItem.Add_Click({ Show-UsageDetails })
 $script:userRequestedExit = $false
 $exitItem.Add_Click({
     $script:userRequestedExit = $true
+    if ($Fallback) { $Fallback.Dismissed = $true }
     $window.Close()
 })
-$window.ContextMenu = $contextMenu
-$window.Add_MouseDoubleClick({
+$bar.ContextMenu = $contextMenu
+$bar.Add_MouseLeftButtonDown({
     param($sender, $eventArgs)
-    if ($eventArgs.ChangedButton -eq [Windows.Input.MouseButton]::Left) {
+    if ($eventArgs.ClickCount -eq 2) {
         Show-UsageDetails
         $eventArgs.Handled = $true
     }
@@ -945,7 +1156,22 @@ $usageTimer.Interval = [TimeSpan]::FromMilliseconds(400)
 $script:lastClockTick = [DateTime]::UtcNow
 $script:nextBadgeRefresh = [DateTime]::UtcNow
 $usageTimer.Add_Tick({
+    # The managed fallback runs under its parent's page lease. A standalone
+    # legacy bar still yields immediately to either managed display mode.
+    $pageLease = $null
+    if ($Fallback -and ($Fallback.Stop -or $Fallback.App.HasExited)) {
+        $window.Close()
+        return
+    }
+    if (-not $Fallback -and [Threading.Mutex]::TryOpenExisting('Local\GPTBubblePage', [ref]$pageLease)) {
+        $pageLease.Dispose()
+        $window.Close()
+        return
+    }
     Receive-UsageEvents
+    if ($Fallback) {
+        $Fallback.Ready = $script:hasData -and $script:contentRendered -and $window.IsVisible
+    }
     $clockNow = [DateTime]::UtcNow
     # 休眠恢复或系统时钟跳变后，下一次 UI tick 立即重算并补读。
     $clockGap = ($clockNow - $script:lastClockTick).TotalSeconds
@@ -985,6 +1211,7 @@ $positionTimer.Add_Tick({
 $window.Add_Closed({
     $usageTimer.Stop()
     $positionTimer.Stop()
+    Disconnect-UsageBar
     if ($script:usageJob) {
         $script:usageCommands.Enqueue('stop')
         Stop-Job -Job $script:usageJob -ErrorAction SilentlyContinue
@@ -1004,6 +1231,7 @@ $window.Add_Closed({
         }
         catch { }
     }
+    [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 })
 
 Start-UsageWatcher
