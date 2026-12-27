@@ -129,6 +129,7 @@ function New-SimulatedPage {
     if ($bridge -match 'http\.get|new WebSocket' -or -not $bridge.Contains('await finishFixture()')) {throw 'Unexpected transport'}
     Write-Fixture 'codex-page.mjs' $bridge
     Write-Fixture 'quota-bar.mjs' (Read-Project 'quota-bar.mjs')
+    Write-Fixture 'session-usage.mjs' (Read-Project 'session-usage.mjs')
     Write-Fixture 'update-renderer.mjs' (Read-Project 'tests\update-renderer.mjs')
     if ($MissingOnStart) {Write-Fixture 'no-menu.flag' '1'}
     if ($ShortLoss) {Write-Fixture 'short.flag' '1'}
@@ -241,7 +242,7 @@ try {
         $null=$p.WaitForExit(9000)
         $p.Dispose()
     }
-    foreach ($file in "$workerName.exe",'codex-page.mjs','update-renderer.mjs','quota-bar.mjs','CodexUsageOverlay.ps1',
+    foreach ($file in "$workerName.exe",'codex-page.mjs','update-renderer.mjs','quota-bar.mjs','session-usage.mjs','CodexUsageOverlay.ps1',
         'Watch-CodexUsage.ps1','no-menu.flag','short.flag','flap.flag','flap.ok','dom.ready','lost.ms','wpf.ready','standby.ok','wpf.closed','resumed.ok','clean.ok','failed.txt') {
         $path=Join-Path $dir $file
         if (Test-Path -LiteralPath $path) {Remove-Item -LiteralPath $path}

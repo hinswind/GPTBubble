@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^[0-9A-Za-z.-]+$') { throw '版本号只能包含字母、数字、点和连字符。' }
 $files = @(
     'Install.cmd','Setup-GPTBubble.ps1','发行说明.txt','GPTBubble.exe',
-    'Open-Codex.vbs','Start-CodexPage.ps1','codex-page.mjs','quota-bar.mjs',
+    'Open-Codex.vbs','Start-CodexPage.ps1','codex-page.mjs','quota-bar.mjs','session-usage.mjs',
     'Watch-CodexLaunch.ps1','CodexLaunchGuard.cs',
     'CodexUsageOverlay.ps1','Watch-CodexUsage.ps1','Get-CodexUsage.ps1',
     'Run-GPTBubble.ps1','Launch-GPTBubble.vbs','Install-Startup.ps1','Restart-GPTBubble.ps1',

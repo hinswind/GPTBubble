@@ -219,6 +219,70 @@ function Stop-BubbleFallback($bubble) {
     }
 }
 
+function Invoke-VerifiedPageLoop($runtime, $session, $guard, $stopSignal = $null) {
+    # One owner for the whole lifetime, including retries. Never activate or
+    # close the desktop here. Revalidate identity and port before every retry.
+    $owner = $session.AppProcess
+    $expectedPort = $session.Port
+    $delay = 2
+    $backup = $null
+    $retry = $false
+    try {
+        while (!$owner.HasExited -and !($stopSignal -and $stopSignal.WaitOne(0))) {
+            $startedAt = [Environment]::TickCount64
+            try {
+                if ($retry) {
+                    $session = Get-LivePageSession $runtime $owner
+                    if ($session.Port -ne $expectedPort) { throw 'Page endpoint changed' }
+                    if ($backup) {
+                        Stop-BubbleFallback $backup
+                        $dismissed = $backup.Control.Dismissed
+                        $backup = $null
+                        if ($dismissed) { return }
+                    }
+                    Write-PageStatus '已核验原窗口，正在重连内嵌条'
+                }
+                $result = Start-QuotaSession $runtime $session {
+                    Sync-DesktopOwner $owner $runtime $guard
+                } -StopSignal $stopSignal
+                if ($result -ne 'reload') { return }
+                $delay = 2
+            } catch {
+                if ($owner.HasExited) { return }
+                if ([Environment]::TickCount64 - $startedAt -gt 60000) { $delay = 2 }
+                $reason = "$($_.Exception.GetType().Name) / $($_.InvocationInfo.ScriptLineNumber)"
+                Write-PageStatus "内嵌连接中断（$reason），$delay 秒后重试"
+                if ($delay -ge 8 -and !$backup) {
+                    $backup = Start-BubbleFallback $owner $runtime -PageOwner
+                }
+                for ($i=0; $i -lt $delay; $i++) {
+                    if (($stopSignal -and $stopSignal.WaitOne(0)) -or
+                        ($backup -and $backup.Control.Dismissed) -or $owner.WaitForExit(1000)) { return }
+                }
+                $delay = [Math]::Min(60, 2 * $delay)
+            }
+            $retry = $true
+        }
+    } finally { if ($backup) { Stop-BubbleFallback $backup } }
+}
+
+function Connect-ExistingQuotaPage($app, $stopSignal) {
+    $created = $false
+    $lease = [Threading.Mutex]::new($false, 'Local\GPTBubblePage', [ref]$created)
+    try {
+        if (!$created) { return $false }
+        $desktop = Find-DesktopRuntime
+        $session = Get-LivePageSession $desktop $app
+        $guard = @{armed=[DateTime]::UtcNow; next=0L; seen=0}
+        Write-PageStatus '已核验现有增强窗口，正在连接'
+        Invoke-VerifiedPageLoop $desktop $session $guard $stopSignal
+        return $true
+    } catch {
+        Write-PageStatus "现有窗口未能接入（$($_.Exception.GetType().Name) / $($_.InvocationInfo.ScriptLineNumber)）"
+        return $false
+    } finally { $lease.Dispose() }
+}
+
 function Wait-DesktopExit($app, $runtime, $stop = $null, $guard = $null, [switch]$Fallback, [switch]$PageOwner, [switch]$UpdateRestart) {
     if (-not $guard) { $guard = @{armed=[DateTime]::UtcNow; next=0L; seen=0} }
     $bubble = $null
@@ -481,9 +545,8 @@ function Watch-CodexLaunch([switch]$CheckOnly) {
                     $fallback = $true
                 } elseif ($decision -eq 'arguments' -and
                     $roots[0].CommandLine -match '(?:^|\s)--remote-debugging-address=127\.0\.0\.1\s+--remote-debugging-port=\d+\s*$') {
-                    # A failed activation can leave our own Store client running.
-                    # The shared lease prevents shadowing a live or dismissed bar.
-                    $fallback = $true
+                    # Reattach after a watcher restart only if nobody owns the page.
+                    $fallback = -not (Connect-ExistingQuotaPage $app $stop)
                 }
                 Write-GPTBubbleLog 'INFO' "冷启动处理结果 $decision（PID=$($app.Id)）"
             } catch {

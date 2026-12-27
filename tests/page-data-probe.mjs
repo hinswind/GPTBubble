@@ -13,5 +13,6 @@ input.on('line', line => {
   if (credits?.unlimited && view.available !== '不限量') process.exit(1);
   if (!credits?.unlimited && /^\d+(\.\d+)?$/.test(String(credits?.balance)) && !view.available) process.exit(1);
   if (++seen === 1) { console.log('mounted'); console.log('refresh'); }
-  else process.exit(process.argv[2] === '-1' ? 7 : 0);
+  else if (process.argv[2] === '-1') process.exit(7);
+  else console.log('exit');
 });

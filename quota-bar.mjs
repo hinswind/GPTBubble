@@ -252,15 +252,21 @@ export function installQuotaBar(standby = false, leaseMs = 0) {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   let bound = null, generation = 0, stats = null, stamp = '';
   function locate() {
-    const candidates = [...document.querySelectorAll(anchor)].filter(e =>
-      e.closest('[data-composer-placement="thread"]') &&
-      e.closest('[data-app-shell-active-page="true"]') &&
-      !e.closest('aside,[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]') &&
-      e.checkVisibility({visibilityProperty:true}) && e.getClientRects().length);
+    const rows = [...document.querySelectorAll(activeRow)];
+    const visible = e => e.checkVisibility({visibilityProperty:true}) && e.getClientRects().length;
+    const candidates = [...document.querySelectorAll(anchor)].filter(e => {
+      const composer = e.closest('[data-composer-placement="thread"]');
+      if (!composer || !e.closest('[data-app-shell-active-page="true"]') ||
+          e.closest('aside,[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]')) return false;
+      // A layout-only marker may have no box. Require independent confirmation
+      // from the active local sidebar row as well as a visible composer.
+      return visible(e) || (visible(composer) && rows.length > 0 &&
+        rows.every(row => row.getAttribute('data-sidebar-archive-thread-id') ===
+          e.getAttribute('data-above-composer-conversation-id')));
+    });
     if (candidates.length !== 1) return null;
     const el = candidates[0], id = el.getAttribute('data-above-composer-conversation-id');
     if (!uuid.test(id)) return null;
-    const rows = [...document.querySelectorAll(activeRow)];
     if (rows.some(row => row.getAttribute('data-sidebar-archive-thread-id') !== id ||
         row.getAttribute('data-app-action-sidebar-thread-host-id') !== 'local')) return null;
     return {el,id,rows};
@@ -598,6 +604,8 @@ export function installQuotaBar(standby = false, leaseMs = 0) {
   }
   globalThis[key] = {
     dispose, sessionKey,
+    statsVisible: () => !!stats?.tokens && !context.hidden && !!percent.textContent &&
+      context.offsetWidth > 0 && getComputedStyle(context).visibility === 'visible',
     tick(data, standby = false, snapshot) {
       renew();
       deadline = Date.now() + 20000;

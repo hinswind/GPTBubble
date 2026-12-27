@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { installQuotaBar, quotaView } from './quota-bar.mjs';
+import { SessionUsage } from './session-usage.mjs';
 
 // 仅处理商店客户端内部页面。浏览器标签、网页、开发工具和 iframe 都不接收数据。
 export function isShell(url) {
@@ -44,7 +45,9 @@ function connect(port, id) {
     pending.clear();
   };
   ws.onmessage = event => {
-    const message = JSON.parse(event.data);
+    let message;
+    try { message = JSON.parse(event.data); } catch { ws.close(); return; }
+    if (!message) return;
     pending.get(message.id)?.(message);
   };
   return {
@@ -67,14 +70,15 @@ function connect(port, id) {
   };
 }
 
-export function bindQuota(channel) {
-  let contextId, previous, lastPaint = 0, missingMs = 0;
+export function bindQuota(channel, usage = new SessionUsage()) {
+  let contextId, previous, lastPaint = 0, missingMs = 0, statsState = 'unbound';
   async function run(expression) {
     const response = await channel.send('Runtime.evaluate', { contextId, expression, returnByValue:true });
     return response.result.value;
   }
   return {
     get missingMs() { return missingMs; },
+    get statsState() { return statsState; },
     async tick(view, standby = false) {
       if (!contextId) {
         const {frameTree:{frame}} = await channel.send('Page.getFrameTree');
@@ -83,10 +87,15 @@ export function bindQuota(channel) {
         contextId = world.executionContextId;
         if (!Number.isInteger(contextId)) throw new Error('context');
         await run('if (location.protocol==="app:" && location.host==="-" && ["/","/index.html"].includes(location.pathname)) (' +
-          installQuotaBar.toString() + ')(' + Boolean(standby) + ')');
+          installQuotaBar.toString() + ')(' + Boolean(standby) + ', 6000)');
       }
       const repaint = view !== previous || Date.now() - lastPaint >= 30000;
-      const status = await run('globalThis.__gptBubbleBar?.tick(' + (repaint ? JSON.stringify(view ?? null) : 'null') + ',' + Boolean(standby) + ')');
+      const key = await run('globalThis.__gptBubbleBar?.sessionKey?.()');
+      const snapshot = usage.snapshot(key);
+      const report = await run('(()=>{const status=globalThis.__gptBubbleBar?.tick(' + (repaint ? JSON.stringify(view ?? null) : 'null') + ',' + Boolean(standby) + ',' + JSON.stringify(snapshot) + ');return {status,visible:globalThis.__gptBubbleBar?.statsVisible?.()}})()');
+      const status = report?.status;
+      statsState = report?.visible ? 'ready' : !key ? 'unbound' :
+        !snapshot?.stats ? 'pending' : !snapshot.stats.context ? 'no-context' : 'hidden';
       if (!status) throw new Error('expired');
       if (repaint) { previous = view; lastPaint = Date.now(); }
       missingMs = status.missingMs ?? 0;
@@ -155,7 +164,7 @@ async function main(port, allowBubble) {
     } catch { if (!view) view = { error:true }; }
   });
   input.once('close', () => { stopping = true; });
-  let failures = 0, confirmHidden = false;
+  let failures = 0, confirmHidden = false, lastStats, lastHeartbeat = 0;
   try {
     while (!stopping) {
       if (!confirmHidden && (Date.now() - lastList >= 3500 || !sessions.size)) {
@@ -169,7 +178,7 @@ async function main(port, allowBubble) {
           for (const {id} of pages) {
             if (!sessions.has(id)) sessions.set(id, bindQuota(connect(port, id)));
           }
-        } catch { if (++failures >= 4 && !allowBubble) throw new Error('disconnected'); }
+        } catch { if (++failures >= 4) throw new Error('disconnected'); }
       }
       confirmHidden = false;
       const hidden = display.standby;
@@ -190,6 +199,14 @@ async function main(port, allowBubble) {
       // Do the hidden confirmation immediately instead of waiting another poll.
       if (!hidden && display.standby) { confirmHidden = true; continue; }
       if (status !== lastStatus) { console.log(status); lastStatus = status; }
+      const available = [...sessions.values()].map(s => s.statsState);
+      const stats = status === 'ready' && ['ready','hidden','no-context','pending','unbound'].find(s => available.includes(s));
+      if (stats && stats !== lastStats) console.log('stats-' + stats);
+      lastStats = stats;
+      if (performance.now() - lastHeartbeat >= 5000) {
+        console.log('heartbeat');
+        lastHeartbeat = performance.now();
+      }
       const delay = display.standby && !sessions.size ? 1000 : display.delay(performance.now());
       await new Promise(resolve => setTimeout(resolve, delay));
     }

@@ -17,7 +17,7 @@ try {
     if (-not $codex) {
         $missing += 'Codex CLI：安装 Node.js 后，在终端运行 npm.cmd install -g @openai/codex，然后重新打开 Install.cmd。'
     }
-    foreach ($file in @('Start-CodexPage.ps1','Watch-CodexLaunch.ps1','CodexLaunchGuard.cs','codex-page.mjs','quota-bar.mjs',
+    foreach ($file in @('Start-CodexPage.ps1','Watch-CodexLaunch.ps1','CodexLaunchGuard.cs','codex-page.mjs','quota-bar.mjs','session-usage.mjs',
         'CodexUsageOverlay.ps1','Watch-CodexUsage.ps1','Get-CodexUsage.ps1','Run-GPTBubble.ps1','Launch-GPTBubble.vbs','Install-Startup.ps1')) {
         if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $file))) {
             $missing += "发行包缺少 $file，请完整解压后重试。"

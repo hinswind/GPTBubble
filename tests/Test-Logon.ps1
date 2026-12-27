@@ -79,10 +79,11 @@ function Get-DesktopTrayState {
 function Wait-DesktopExit($app,$runtime,$stop,$guard,[switch]$Fallback,[switch]$UpdateRestart,[switch]$PageOwner){
     if (-not $stop) {
         if ($app.Id -ne 700004 -or $script:state -ne 'enhanced') {throw 'Unexpected replacement client'}
+        if ($Fallback) {throw 'Duplicate bar after a healthy activation'}
         if ($script:condition -eq 'update-disconnect') {
-            if (-not $Fallback -or -not $PageOwner) {throw 'Missing fallback on the new owner'}
-            $script:state='bubble'
-        } elseif ($Fallback) {throw 'Duplicate bar after a healthy activation'}
+            if ($script:tries -ne 2) {throw 'Expected one successful reattach'}
+            $script:state='reconnected'
+        }
         return
     }
     if ($UpdateRestart.IsPresent -ne ($script:condition -like 'update*')) {throw 'Unexpected update handling'}
@@ -125,11 +126,16 @@ function Start-DesktopSession($runtime,$port,[switch]$RestoreOnLaunchError){
     $script:launches++
     $script:state='enhanced'
     $replacement=[pscustomobject]@{Id=700004;HasExited=$false}
+    $replacement | Add-Member ScriptMethod WaitForExit {param($ms) $false}
     $replacement | Add-Member ScriptMethod Dispose {}
     [pscustomobject]@{AppProcess=$replacement;Port=$port}
 }
+function Get-LivePageSession($runtime,$app) {
+    if ($app.Id -ne 700004) {throw 'Unexpected reconnect owner'}
+    [pscustomobject]@{AppProcess=$app;Port=55123}
+}
 function Start-QuotaSession($runtime,$session) {
-    if ($script:condition -eq 'update-disconnect') {throw 'Simulated renderer disconnect'}
+    if ($script:condition -eq 'update-disconnect' -and ++$script:tries -eq 1) {throw 'Simulated renderer disconnect'}
 }
 function Sync-DesktopOwner {throw 'No live tray access'}
 function Start-Process {throw 'No real launches'}
@@ -160,8 +166,9 @@ function Test-Login($name,$assistant,$client,$observed,$elapsed,$idle,$condition
         $script:state=if($script:condition -in @('click','update-click')){'native-winner'}else{'off'}
         return $true
     }
+    $script:tries=0
     & $loop
-    if ($condition -eq 'update-disconnect' -and $script:state -ne 'bubble') {throw 'Renderer failure lost Bubble'}
+    if ($condition -eq 'update-disconnect' -and $script:state -ne 'reconnected') {throw 'Renderer did not reconnect'}
     if ($condition -eq 'update-handoff' -and ($script:reads -lt 9 -or $script:discoveries -ne 4)) {
         throw 'Did not wait for the previous process and delayed Store registration'
     }

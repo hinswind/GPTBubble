@@ -30,13 +30,24 @@ function Find-DesktopRuntime([switch]$StoreOnly) {
     $runtime = [pscustomobject]@{ App = $app; Launcher = [CodexLaunchGuard]::AppId; Node = $null; Version = $pkg.Version }
     if ($StoreOnly) { return $runtime }
     [CodexLaunchGuard]::CheckActivation()
-    $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    if ((& $node -p 'typeof WebSocket') -ne 'function') { throw '页面模式需要支持 WebSocket 的 Node.js 22.4 或更新版本。' }
+    # Keep the system Node installation unchanged. Use the bundled runtime when needed.
+    $node = $null
+    $candidates = @(
+        (Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+        (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and [IO.File]::Exists($candidate) -and (& $candidate -p 'typeof WebSocket') -eq 'function') {
+            $node = $candidate
+            break
+        }
+    }
+    if (-not $node) { throw '页面模式需要支持 WebSocket 的 Node.js 22.4 或更新版本。' }
     $cli = (Get-Command codex.cmd -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     if (-not [IO.File]::Exists((Join-Path (Split-Path $cli) 'node_modules\@openai\codex\bin\codex.js'))) {
         throw '找不到 Codex CLI 入口。'
     }
-    foreach ($name in @('quota-bar.mjs','codex-page.mjs','Watch-CodexUsage.ps1')) {
+    foreach ($name in @('quota-bar.mjs','codex-page.mjs','session-usage.mjs','Watch-CodexUsage.ps1')) {
         if (-not [IO.File]::Exists((Join-Path $PSScriptRoot $name))) { throw "缺少 $name" }
     }
     $null = Get-Command Get-NetTCPConnection -ErrorAction Stop
@@ -157,7 +168,7 @@ function Request-PageReload($runtime) {
     }
 }
 
-function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray) {
+function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray, $StopSignal = $null) {
     $commands = [Collections.Concurrent.ConcurrentQueue[string]]::new()
     $watcher = Join-Path $PSScriptRoot 'Watch-CodexUsage.ps1'
     $bridge = [Diagnostics.Process]::new()
@@ -191,12 +202,17 @@ function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray) {
         $mounted = $false
         $awaitingPage = $false
         $until = [Environment]::TickCount64 + 65000
-        while (-not $session.AppProcess.HasExited -and -not $bridge.HasExited) {
+        $lastSignal = [Environment]::TickCount64
+        while (-not $session.AppProcess.HasExited) {
+            if ($StopSignal -and $StopSignal.WaitOne(0)) { return }
+            if (![bool]$pending.IsCompleted -and [Environment]::TickCount64 - $lastSignal -gt 45000) {
+                throw '页面组件未响应。'
+            }
             if ($checkTray) { & $checkTray }
             if ($bubble -and $bubble.Control.Dismissed) { return }
             if ($reloadSignal.WaitOne(0)) { return 'reload' }
             if ($job.State -notin @('NotStarted', 'Running')) { throw '本地用量服务已停止。' }
-            if ($job.Output.Count -gt 0) {
+            if (!$bridge.HasExited -and !$pending.IsCompleted -and $job.Output.Count -gt 0) {
                 foreach ($line in @(Receive-Job -Job $job)) {
                     if ($line) {
                         $latest = [string]$line
@@ -207,6 +223,7 @@ function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray) {
             }
             if ($pending.Wait(300)) {
                 if ($null -eq $pending.Result) { break }
+                $lastSignal = [Environment]::TickCount64
                 $status = $pending.Result
                 $pending = $bridge.StandardOutput.ReadLineAsync()
                 # A previous bridge may have queued fallback while we were
@@ -223,6 +240,17 @@ function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray) {
                 }
                 switch ($status) {
                     'exit' { return }
+                    'heartbeat' { continue }
+                    { $_ -in 'stats-ready','stats-hidden','stats-unbound','stats-pending','stats-no-context' } {
+                        $label = @{
+                            'stats-ready'='会话 Token 圆环可见'
+                            'stats-hidden'='有上下文数据，圆环暂不可见'
+                            'stats-unbound'='未识别唯一的本地会话'
+                            'stats-pending'='等待本地会话用量记录'
+                            'stats-no-context'='等待上下文快照'
+                        }[$status]
+                        if ($mounted -and !$bubble) { Write-PageStatus "内嵌额度已显示，$label" }
+                    }
                     'refresh' { $commands.Enqueue('refresh') }
                     'prepare' {
                         if (-not $bubble) {
@@ -267,8 +295,12 @@ function Start-QuotaSession($runtime, $session, [scriptblock]$checkTray) {
                 throw '当前版本未发现可用的 Codex 页面标题栏。'
             }
         }
-        if (-not $session.AppProcess.HasExited -and (-not $bridge.WaitForExit(1000) -or $bridge.ExitCode -ne 0)) {
+        if (-not $session.AppProcess.HasExited) {
             if ($bubble -and $bubble.Control.Dismissed) { return }
+            $null = $bridge.WaitForExit(1000)
+            if ($bridge.HasExited -and (Get-Command Write-GPTBubbleLog -ErrorAction SilentlyContinue)) {
+                Write-GPTBubbleLog 'WARN' "页面组件意外退出，退出码 $($bridge.ExitCode)"
+            }
             throw '页面连接已断开。'
         }
     } finally {
@@ -301,18 +333,7 @@ function Invoke-PageSession($runtime, [int]$port, [switch]$RestoreOnLaunchError)
     try {
         Write-PageStatus '已核对本机 Codex 进程，等待页面标题栏'
         $guard = @{armed=[DateTime]::UtcNow; next=0L; seen=0}
-        try {
-            while ((Start-QuotaSession $runtime $session { Sync-DesktopOwner $session.AppProcess $runtime $guard }) -eq 'reload') {
-                $session = Get-LivePageSession $runtime $session.AppProcess
-                Write-PageStatus '已释放旧组件，正在原窗口重新加载额度条'
-            }
-        } catch {
-            if (-not $session.AppProcess.HasExited) {
-                Write-PageStatus "页面连接失败，保留 Codex，等待旧条释放（$($_.Exception.GetType().Name)）"
-                Wait-DesktopExit $session.AppProcess $runtime -guard $guard -Fallback -PageOwner
-            }
-            return
-        }
+        Invoke-VerifiedPageLoop $runtime $session $guard
         Write-PageStatus '页面增强已退出'
         # 即使用户在页面内退出额度条，本次打开也不再接管。
         Wait-DesktopExit $session.AppProcess $runtime -guard $guard
